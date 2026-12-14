@@ -1,0 +1,34 @@
+# Compilation Rust
+target/
+
+# Secrets et clés privées
+.env
+.env.*
+id_rsa*
+id_ed25519*
+*.pem
+*.key
+
+# Modèles
+*.gguf
+*.safetensors
+
+# Images de VM générées
+*.img
+*.raw
+*.qcow2
+*.vmdk
+*.ext4
+*.squashfs
+
+# Journaux de vraies sessions (seules les fixtures fictives sont versionnées)
+*.jsonl
+!**/fixtures/**/*.jsonl
+
+# Éditeurs et systèmes
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store

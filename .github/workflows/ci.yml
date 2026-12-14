@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:          # chaque push, sur toutes les branches (dont main)
+  pull_request:  # chaque PR, testée comme si elle était déjà fusionnée dans main
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Tant qu'aucune crate n'existe, cargo échoue : on saute les étapes.
+      - name: Détecter les crates
+        id: crates
+        run: |
+          if ls crates/*/Cargo.toml >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "Aucune crate pour l'instant : vérifications ignorées."
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.crates.outputs.present == 'true'
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.crates.outputs.present == 'true'
+
+      - name: Formatage
+        if: steps.crates.outputs.present == 'true'
+        run: cargo fmt --all --check
+
+      - name: Lint
+        if: steps.crates.outputs.present == 'true'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Compilation
+        if: steps.crates.outputs.present == 'true'
+        run: cargo build --workspace --all-targets
+
+      - name: Tests
+        if: steps.crates.outputs.present == 'true'
+        run: cargo test --workspace
