@@ -34,6 +34,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "daedalus-sim"
+version = "0.1.0"
+dependencies = [
+ "daedalus-bus",
+ "daedalus-types",
+ "tokio",
+]
+
+[[package]]
 name = "daedalus-types"
 version = "0.1.0"
 dependencies = [

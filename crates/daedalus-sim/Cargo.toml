@@ -1,0 +1,10 @@
+[package]
+name = "daedalus-sim"
+version = "0.1.0"
+description = "Émetteur d'événements simulés pour le bus Daedalus (dev, dashboard, rôle C)"
+edition.workspace = true
+
+[dependencies]
+daedalus-bus = { path = "../daedalus-bus" }
+daedalus-types = { path = "../daedalus-types" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
