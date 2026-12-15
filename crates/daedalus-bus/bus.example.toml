@@ -1,0 +1,10 @@
+# Compte Linux (UID) -> composant. Un UID absent est refusé et journalisé.
+# Composants : gateway, proxy, audit_collector, classifier, profiler, agent,
+# rules, validator, orchestrator, dashboard, simulator (dev seulement).
+[accounts]
+1001 = "gateway"
+1002 = "proxy"
+1003 = "validator"
+1004 = "orchestrator"
+1005 = "agent"
+1006 = "dashboard"
