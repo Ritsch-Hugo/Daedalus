@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::net::SocketAddr;
+use std::os::unix::fs::DirBuilderExt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -85,7 +86,12 @@ impl Shared {
             // Refusé par `Config::check`.
             _ => unreachable!("configuration du backend déjà validée"),
         };
-        std::fs::create_dir_all(&cfg.recording_dir)
+        // 0700 : seuls les identifiants de session (noms de fichiers) restent
+        // invisibles aux autres comptes de la machine.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&cfg.recording_dir)
             .map_err(|e| StartError::Io("dossier des enregistrements", e))?;
         let killers = Arc::new(Killers::default());
         let bus = BusHandle::connect(&cfg.bus_socket, killers.clone())

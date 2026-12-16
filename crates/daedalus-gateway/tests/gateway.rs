@@ -174,6 +174,13 @@ impl server::Handler for Backend {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        // « flood » : web-01 envoie beaucoup de sortie d'un coup.
+        if data.starts_with(b"flood") {
+            for _ in 0..256 {
+                session.data(channel, vec![b'x'; 32 * 1024])?;
+            }
+            return Ok(());
+        }
         session.data(channel, data.to_vec())
     }
 }
@@ -658,4 +665,48 @@ async fn losing_the_bus_stops_running_sessions_and_refuses_new_ones() {
         .await
         .unwrap()
         .success());
+}
+
+#[tokio::test]
+async fn kill_still_works_when_the_client_stopped_reading() {
+    // L'attaquant ne lit plus pendant que web-01 envoie 8 Mio : la gateway se
+    // bloque en écrivant vers lui. L'ordre kill doit quand même fermer la session.
+    let env = start_env("").await;
+    let h = login(&env).await;
+    let mut ch = shell(&h).await;
+    ch.data_bytes(b"flood\r".to_vec()).await.unwrap();
+    // On ne lit plus : la fenêtre du client se remplit et la gateway attend.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let opened = env.bus.wait_for("session_opened").await;
+    let kill = Envelope::new(&opened.session_id, Message::Order(Order::Kill {}));
+    env.bus.to_gateway.send(kill.to_line().unwrap()).unwrap();
+
+    let closed = tokio::time::timeout(Duration::from_secs(8), env.bus.wait_for("session_closed"))
+        .await
+        .expect("session_closed jamais émis : la session est restée bloquée");
+    match closed.message {
+        Message::SessionClosed(c) => assert_eq!(c.reason, CloseReason::Killed),
+        other => panic!("{other:?}"),
+    }
+    // Preuve que le test n'est pas vide : la gateway n'avait pas fini de relayer
+    // les 8 Mio (elle était bloquée en écriture), donc l'enregistrement est incomplet.
+    let cast = std::fs::metadata(env.recordings.join(format!("{}.cast", closed.session_id)))
+        .unwrap()
+        .len();
+    assert!(
+        cast < 7_000_000,
+        "tout a été relayé ({cast} octets) : pas de blocage simulé"
+    );
+}
+
+#[tokio::test]
+async fn recording_directory_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = start_env("").await;
+    let mode = std::fs::metadata(&env.recordings)
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o077, 0, "dossier lisible par d'autres : {mode:o}");
 }
