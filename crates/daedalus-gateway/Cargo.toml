@@ -3,3 +3,17 @@ name = "daedalus-gateway"
 version = "0.1.0"
 description = "Gateway SSH Daedalus : entrée de l'attaquant, relais vers web-01, capture des frappes"
 edition.workspace = true
+
+[dependencies]
+daedalus-capture = { path = "../daedalus-capture" }
+daedalus-types = { path = "../daedalus-types" }
+russh = "0.66"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs", "signal"] }
+toml = "0.8"
+
+[dev-dependencies]
+daedalus-bus = { path = "../daedalus-bus" }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["process"] }
