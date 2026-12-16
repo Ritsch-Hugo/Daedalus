@@ -14,11 +14,12 @@ cargo run -p daedalus-gateway -- --config crates/daedalus-gateway/gateway.exampl
 - **Bus** : émet `session_opened` (adresse pseudonymisée, jamais l'IP en clair), `session_input` (une ligne par Entrée, caractères de contrôle échappés) et `session_closed` (`disconnect`, `timeout` ou `killed`). Lit `order` et arrête la session sur `kill`.
 - **Enregistrement** : un fichier asciicast par session, en ajout seul, droits `0600`, taille plafonnée.
 - **Refus** : redirection de port, X11, sous-systèmes (sftp), un seul canal par connexion.
-- **Limites** : sessions simultanées, durée maximale, inactivité, taille d'une ligne, essais d'authentification.
-- **Sans bus** : une connexion n'est pas acceptée, plutôt que de laisser l'attaquant agir sans trace.
+- **Limites** : sessions simultanées, durée maximale, inactivité, délai pour ouvrir un shell, taille d'une ligne, essais d'authentification. Un superviseur par session les impose, même si une écriture réseau est bloquée.
+- **Web-01** : sa clé d'hôte doit être celle indiquée dans la configuration, sinon aucun identifiant n'est envoyé.
+- **Dernière ligne** : une commande tapée sans Entrée est quand même envoyée au bus à la fermeture.
+- **Sans bus** : une connexion n'est pas acceptée, et les sessions en cours sont arrêtées, plutôt que de laisser l'attaquant agir sans trace.
 
 ## Pas encore fait
 
 - Limite globale de connexions avant authentification.
-- Clé d'hôte de web-01 non vérifiée (réseau interne supposé isolé).
 - Comptes d'entrée lus dans un fichier ; ils viendront du registre (point B6).

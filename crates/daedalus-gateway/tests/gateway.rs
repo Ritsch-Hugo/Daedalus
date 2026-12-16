@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 struct FakeBus {
     seen: Arc<Mutex<Vec<Envelope>>>,
     to_gateway: mpsc::UnboundedSender<String>,
+    cut: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl FakeBus {
@@ -27,27 +28,44 @@ impl FakeBus {
         let listener = UnixListener::bind(path).unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (cut_tx, mut cut_rx) = tokio::sync::oneshot::channel::<()>();
         let seen2 = seen.clone();
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let (r, mut w) = stream.into_split();
-            tokio::spawn(async move {
+            let writer = tokio::spawn(async move {
                 while let Some(line) = rx.recv().await {
                     w.write_all(line.as_bytes()).await.unwrap();
                     w.write_all(b"\n").await.unwrap();
                 }
             });
             let mut lines = BufReader::new(r).lines();
-            while let Some(line) = lines.next_line().await.unwrap() {
-                seen2
-                    .lock()
-                    .unwrap()
-                    .push(Envelope::from_line(&line).unwrap());
+            loop {
+                tokio::select! {
+                    line = lines.next_line() => match line.unwrap() {
+                        Some(line) => seen2
+                            .lock()
+                            .unwrap()
+                            .push(Envelope::from_line(&line).unwrap()),
+                        None => break,
+                    },
+                    _ = &mut cut_rx => break,
+                }
             }
+            // Les deux moitiés de la liaison tombent : le bus a disparu.
+            writer.abort();
         });
         FakeBus {
             seen,
             to_gateway: tx,
+            cut: Mutex::new(Some(cut_tx)),
+        }
+    }
+
+    /// Coupe la liaison, comme si le bus s'arrêtait.
+    fn cut(&self) {
+        if let Some(tx) = self.cut.lock().unwrap().take() {
+            let _ = tx.send(());
         }
     }
 
@@ -197,12 +215,18 @@ struct Env {
 }
 
 async fn start_env(limits: &str) -> Env {
+    start_env_with(limits, false).await
+}
+
+/// `wrong_host_key` : la config attend une autre clé d'hôte que celle de web-01.
+async fn start_env_with(limits: &str, wrong_host_key: bool) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();
     std::fs::write(p.join("salt"), "sel-de-test-0123456789abcdef").unwrap();
     std::fs::write(p.join("accounts"), "admin:pw-attaquant\n").unwrap();
     std::fs::write(p.join("backend_pw"), "backend-pw\n").unwrap();
     keygen(&p.join("host_key"));
+    keygen(&p.join("other_key"));
     let bus = FakeBus::start(&p.join("bus.sock"));
     let backend = start_backend(p).await;
 
@@ -219,11 +243,19 @@ mode = "rules"
 [backend]
 addr = "{backend}"
 user = "root"
+host_public_key_file = "{pub_key}"
 password_file = "{d}/backend_pw"
 [limits]
 {limits}
 "#,
-        d = p.display()
+        d = p.display(),
+        pub_key = p
+            .join(if wrong_host_key {
+                "other_key.pub"
+            } else {
+                "backend_key.pub"
+            })
+            .display()
     );
     let shared = Shared::new(Config::parse(&text).unwrap()).await.unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -511,4 +543,119 @@ async fn real_openssh_client_can_log_in_and_run_a_command() {
     );
     env.bus.wait_for("session_closed").await;
     assert_eq!(env.bus.types().first(), Some(&"session_opened"));
+}
+
+#[tokio::test]
+async fn wrong_backend_host_key_means_no_credentials_are_sent() {
+    // La config attend une autre clé que celle de web-01 : la gateway ne doit
+    // pas s'authentifier auprès de lui, donc l'attaquant n'obtient pas de shell.
+    let env = start_env_with("", true).await;
+    let h = login(&env).await;
+    let mut ch = h.channel_open_session().await.unwrap();
+    ch.request_shell(true).await.unwrap();
+    let got = read_until(&mut ch, "Connection closed").await;
+    assert!(!got.contains("web-01$"), "{got}");
+    let closed = env.bus.wait_for("session_closed").await;
+    assert_eq!(
+        closed.session_id,
+        env.bus.find("session_opened").unwrap().session_id
+    );
+}
+
+#[tokio::test]
+async fn unterminated_line_is_still_captured_when_the_client_leaves() {
+    let env = start_env("").await;
+    let h = login(&env).await;
+    let mut ch = shell(&h).await;
+    ch.data_bytes(b"rm -rf /tmp/x".to_vec()).await.unwrap();
+    read_until(&mut ch, "rm -rf /tmp/x").await;
+    // Le client part sans avoir appuyé sur Entrée.
+    ch.eof().await.unwrap();
+    ch.close().await.unwrap();
+    env.bus.wait_for("session_closed").await;
+
+    let lines: Vec<String> = env
+        .bus
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.message.type_name() == "session_input")
+        .map(|e| serde_json::to_string(e).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("\"line\":\"rm -rf /tmp/x\""),
+        "{}",
+        lines[0]
+    );
+    // La ligne est partie avant la fin de session.
+    assert_eq!(env.bus.types().last(), Some(&"session_closed"));
+}
+
+#[tokio::test]
+async fn backspace_is_kept_when_there_is_no_terminal() {
+    // Sans terminal, la machine reçoit l'octet 0x7f tel quel : le journal ne
+    // doit pas montrer une ligne « propre » que la machine n'a pas lue.
+    let env = start_env("").await;
+    let h = login(&env).await;
+    let mut ch = h.channel_open_session().await.unwrap();
+    ch.request_shell(true).await.unwrap();
+    read_until(&mut ch, "web-01$ ").await;
+    ch.data_bytes(b"lss\x7f\r".to_vec()).await.unwrap();
+    let line = env.bus.wait_for("session_input").await;
+    assert!(serde_json::to_string(&line).unwrap().contains("lss\\\\x7f"));
+}
+
+#[tokio::test]
+async fn backspace_is_applied_with_a_terminal() {
+    let env = start_env("").await;
+    let h = login(&env).await;
+    let ch = shell(&h).await; // demande un terminal
+    ch.data_bytes(b"lss\x7f\r".to_vec()).await.unwrap();
+    let line = env.bus.wait_for("session_input").await;
+    assert!(serde_json::to_string(&line)
+        .unwrap()
+        .contains("\"line\":\"ls\""));
+}
+
+#[tokio::test]
+async fn login_without_opening_a_shell_does_not_hold_a_slot_forever() {
+    let env = start_env("setup_secs = 1\nmax_sessions = 1").await;
+    let _idle = login(&env).await; // s'authentifie puis ne fait rien
+    let closed = env.bus.wait_for("session_closed").await;
+    match closed.message {
+        Message::SessionClosed(c) => assert_eq!(c.reason, CloseReason::Timeout),
+        other => panic!("{other:?}"),
+    }
+    // La place est rendue : un autre attaquant peut entrer.
+    let mut second = connect(&env).await;
+    assert!(second
+        .authenticate_password("admin", "pw-attaquant")
+        .await
+        .unwrap()
+        .success());
+}
+
+#[tokio::test]
+async fn losing_the_bus_stops_running_sessions_and_refuses_new_ones() {
+    let env = start_env("").await;
+    let h = login(&env).await;
+    let mut ch = shell(&h).await;
+    env.bus.cut();
+
+    // La session en cours est coupée : plus rien n'est capturé.
+    let end = tokio::time::timeout(Duration::from_secs(5), async {
+        while ch.wait().await.is_some() {}
+    })
+    .await;
+    assert!(end.is_ok(), "la session est restée ouverte sans bus");
+
+    // Et personne de nouveau n'entre sans trace.
+    let mut second = connect(&env).await;
+    assert!(!second
+        .authenticate_password("admin", "pw-attaquant")
+        .await
+        .unwrap()
+        .success());
 }

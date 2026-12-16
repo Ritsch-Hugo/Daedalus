@@ -38,6 +38,9 @@ pub struct Config {
 pub struct Backend {
     pub addr: String,
     pub user: String,
+    /// Clé publique d'hôte attendue de web-01 (fichier `.pub`). Si la clé
+    /// reçue est autre, la gateway n'envoie aucun identifiant.
+    pub host_public_key_file: PathBuf,
     /// Mot de passe du compte backend (fichier). Exclusif avec `key_file`.
     pub password_file: Option<PathBuf>,
     /// Clé privée du compte backend. Exclusif avec `password_file`.
@@ -54,6 +57,8 @@ pub struct Limits {
     pub max_line_bytes: usize,
     pub max_auth_attempts: usize,
     pub backend_connect_secs: u64,
+    /// Délai pour ouvrir un shell ou une commande après l'authentification.
+    pub setup_secs: u64,
 }
 
 impl Default for Limits {
@@ -67,6 +72,7 @@ impl Default for Limits {
             max_line_bytes: 4096,
             max_auth_attempts: 3,
             backend_connect_secs: 10,
+            setup_secs: 30,
         }
     }
 }
@@ -116,6 +122,7 @@ impl Config {
             || l.max_line_bytes == 0
             || l.max_auth_attempts == 0
             || l.backend_connect_secs == 0
+            || l.setup_secs == 0
         {
             return Err(ConfigError::Invalid(
                 "limits : aucune limite ne peut valoir 0",
@@ -141,6 +148,7 @@ mode = "rules"
 [backend]
 addr = "10.0.0.2:22"
 user = "root"
+host_public_key_file = "web-01.pub"
 password_file = "backend_pw"
 "#;
 

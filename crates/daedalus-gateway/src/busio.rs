@@ -13,15 +13,17 @@ use std::sync::{Arc, Mutex};
 use daedalus_types::{Envelope, Message, Order};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, watch};
 
 /// Sessions qu'on peut arrêter sur ordre du validateur.
 #[derive(Default)]
-pub struct Killers(Mutex<HashMap<String, oneshot::Sender<()>>>);
+pub struct Killers(Mutex<HashMap<String, watch::Sender<bool>>>);
 
 impl Killers {
-    pub fn register(&self, session_id: &str) -> oneshot::Receiver<()> {
-        let (tx, rx) = oneshot::channel();
+    /// Récepteur qui passe à `true` quand l'arrêt est demandé. Plusieurs tâches
+    /// peuvent le suivre (le superviseur de la session, par exemple).
+    pub fn register(&self, session_id: &str) -> watch::Receiver<bool> {
+        let (tx, rx) = watch::channel(false);
         if let Ok(mut map) = self.0.lock() {
             map.insert(session_id.to_string(), tx);
         }
@@ -40,7 +42,7 @@ impl Killers {
             Ok(mut map) => map.remove(session_id),
             Err(_) => None,
         };
-        sender.map(|tx| tx.send(()).is_ok()).unwrap_or(false)
+        sender.map(|tx| tx.send(true).is_ok()).unwrap_or(false)
     }
 }
 
@@ -51,6 +53,7 @@ pub struct BusClosed;
 #[derive(Clone)]
 pub struct BusHandle {
     tx: mpsc::Sender<Envelope>,
+    closed: Arc<watch::Sender<bool>>,
 }
 
 impl BusHandle {
@@ -58,11 +61,23 @@ impl BusHandle {
         self.tx.send(envelope).await.map_err(|_| BusClosed)
     }
 
+    /// Passe à `true` quand la liaison avec le bus est perdue. Sans bus, plus
+    /// rien n'est capturé : les sessions en cours doivent s'arrêter.
+    pub fn closed(&self) -> watch::Receiver<bool> {
+        self.closed.subscribe()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        *self.closed.borrow()
+    }
+
     /// Se connecte au socket du bus (identité : compte Linux du processus).
     pub async fn connect(path: impl AsRef<Path>, killers: Arc<Killers>) -> io::Result<Self> {
         let stream = UnixStream::connect(path).await?;
         let (read_half, mut write_half) = stream.into_split();
         let (tx, mut rx) = mpsc::channel::<Envelope>(1024);
+        let closed = Arc::new(watch::channel(false).0);
+        let (writer_closed, reader_closed) = (closed.clone(), closed.clone());
 
         tokio::spawn(async move {
             while let Some(envelope) = rx.recv().await {
@@ -74,9 +89,10 @@ impl BusHandle {
                     && write_half.write_all(b"\n").await.is_ok();
                 if !written {
                     eprintln!("gateway : liaison avec le bus perdue");
-                    return;
+                    break;
                 }
             }
+            writer_closed.send_replace(true);
         });
 
         tokio::spawn(async move {
@@ -85,7 +101,7 @@ impl BusHandle {
             loop {
                 line.clear();
                 match reader.read_line(&mut line).await {
-                    Ok(0) | Err(_) => return,
+                    Ok(0) | Err(_) => break,
                     Ok(_) => {}
                 }
                 if let Ok(envelope) = Envelope::from_line(line.trim_end_matches(['\n', '\r'])) {
@@ -94,8 +110,9 @@ impl BusHandle {
                     }
                 }
             }
+            reader_closed.send_replace(true);
         });
 
-        Ok(Self { tx })
+        Ok(Self { tx, closed })
     }
 }

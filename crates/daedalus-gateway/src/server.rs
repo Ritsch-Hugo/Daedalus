@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use daedalus_capture::{Pseudonymizer, SaltError};
-use russh::keys::PrivateKey;
+use russh::keys::{PrivateKey, PublicKey};
 use russh::server::{Config as SshConfig, Server};
 use russh::{MethodKind, MethodSet};
 use tokio::net::TcpListener;
@@ -52,6 +52,7 @@ pub struct Shared {
     pub(crate) bus: BusHandle,
     pub(crate) killers: Arc<Killers>,
     pub(crate) backend_auth: BackendAuth,
+    pub(crate) backend_host_key: PublicKey,
     host_key: PrivateKey,
     active: AtomicUsize,
     next_id: AtomicU64,
@@ -69,6 +70,8 @@ impl Shared {
         }
         let host_key = russh::keys::load_secret_key(&cfg.host_key_file, None)
             .map_err(|e| StartError::Key("clé d'hôte", e))?;
+        let backend_host_key = russh::keys::load_public_key(&cfg.backend.host_public_key_file)
+            .map_err(|e| StartError::Key("clé d'hôte de web-01", e))?;
         let backend_auth = match (&cfg.backend.password_file, &cfg.backend.key_file) {
             (Some(path), None) => {
                 let text = std::fs::read_to_string(path)
@@ -99,6 +102,7 @@ impl Shared {
             bus,
             killers,
             backend_auth,
+            backend_host_key,
             host_key,
             active: AtomicUsize::new(0),
             next_id: AtomicU64::new(1),
@@ -109,11 +113,21 @@ impl Shared {
     /// Réserve une place de session. `None` si la limite est atteinte.
     pub(crate) fn try_acquire(&self) -> Option<String> {
         let max = self.cfg.limits.max_sessions;
-        self.active
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < max).then_some(n + 1)
-            })
-            .ok()?;
+        let mut current = self.active.load(Ordering::Acquire);
+        loop {
+            if current >= max {
+                return None;
+            }
+            match self.active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(seen) => current = seen,
+            }
+        }
         let n = self.next_id.fetch_add(1, Ordering::Relaxed);
         Some(format!("s-{:x}-{n}", self.epoch_ms))
     }

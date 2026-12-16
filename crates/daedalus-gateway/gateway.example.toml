@@ -13,6 +13,7 @@ mode = "rules"                                        # fixed, rules ou llm (jam
 [backend]                                             # web-01
 addr = "10.0.0.2:22"
 user = "root"
+host_public_key_file = "/etc/daedalus/gateway/web-01.pub"      # clé d'hôte attendue de web-01 (obligatoire)
 password_file = "/etc/daedalus/gateway/backend_password"   # ou key_file = "...", pas les deux
 
 # Valeurs par défaut, à ajuster.
@@ -24,3 +25,4 @@ max_recording_bytes = 10485760
 max_line_bytes = 4096
 max_auth_attempts = 3
 backend_connect_secs = 10
+setup_secs = 30                                       # délai pour ouvrir un shell après l'authentification

@@ -1,10 +1,16 @@
 //! Une connexion de l'attaquant : authentification, relais vers web-01,
 //! capture des frappes.
+//!
+//! Chaque session authentifiée a un **superviseur** (une tâche). Lui seul
+//! décide quand elle s'arrête : ordre `kill`, durée maximale, inactivité, perte
+//! du bus, shell jamais ouvert. Le relais des octets tourne dans une sous-
+//! future que le superviseur peut annuler à tout moment, même si elle est
+//! bloquée sur une écriture vers un client qui ne lit plus.
 
 use std::fs::{File, OpenOptions};
 use std::net::SocketAddr;
 use std::os::unix::fs::OpenOptionsExt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -13,13 +19,13 @@ use daedalus_types::{
     CloseReason, Envelope, Hostile, Message, SessionClosed, SessionInput, SessionOpened,
 };
 use russh::client;
-use russh::keys::PrivateKeyWithHashAlg;
+use russh::keys::{PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::server::{Auth, Handler, Msg, Session};
 use russh::{
     Channel, ChannelId, ChannelMsg, ChannelOpenFailure, Disconnect, MethodKind, MethodSet, Pty,
 };
-use tokio::sync::{mpsc, oneshot};
-use tokio::time::Instant;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::{timeout, Instant};
 
 use crate::server::{BackendAuth, Shared};
 
@@ -27,8 +33,11 @@ use crate::server::{BackendAuth, Shared};
 const MAX_USERNAME_CHARS: usize = 64;
 /// Terminal par défaut si l'attaquant n'en demande pas.
 const DEFAULT_SIZE: (u32, u32) = (80, 24);
+/// Une écriture vers le client ou le bus ne doit pas bloquer la fin de session.
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 type SharedRecorder = Arc<Mutex<Recorder<File>>>;
+type SharedSplitter = Arc<Mutex<LineSplitter>>;
 
 /// Refus qui laisse l'attaquant réessayer. Sans `proceed_with_methods`, russh
 /// retire la méthode essayée de la liste : avec le mot de passe seul, le
@@ -84,8 +93,20 @@ impl SessionGuard {
 
     async fn finish(&self) {
         if let Some(envelope) = self.closing_message() {
-            let _ = self.shared.bus.send(envelope).await;
+            let _ = timeout(CLEANUP_TIMEOUT, self.shared.bus.send(envelope)).await;
         }
+    }
+
+    async fn emit_input(&self, line: String) -> bool {
+        let message = Message::SessionInput(SessionInput {
+            node: self.shared.cfg.entry_node.clone(),
+            line: Hostile::new(line),
+        });
+        self.shared
+            .bus
+            .send(Envelope::new(&self.id, message))
+            .await
+            .is_ok()
     }
 }
 
@@ -105,62 +126,118 @@ impl Drop for SessionGuard {
     }
 }
 
+/// Tout ce dont le superviseur a besoin pour relayer, prêt à l'ouverture du shell.
+struct Relay {
+    channel: ChannelId,
+    command: Option<Vec<u8>>,
+    pty: Option<(String, u32, u32)>,
+    rx: mpsc::Receiver<Input>,
+    recorder: Option<SharedRecorder>,
+    splitter: SharedSplitter,
+}
+
 /// Un gestionnaire par connexion TCP (créé par `Listener::new_client`).
 pub struct Conn {
     shared: Arc<Shared>,
     peer: Option<SocketAddr>,
     guard: Option<Arc<SessionGuard>>,
-    kill_rx: Option<oneshot::Receiver<()>>,
+    kill_rx: Option<watch::Receiver<bool>>,
+    start_tx: Option<oneshot::Sender<Relay>>,
     channel: Option<ChannelId>,
     pty: Option<(String, u32, u32)>,
     input_tx: Option<mpsc::Sender<Input>>,
-    splitter: LineSplitter,
+    splitter: Option<SharedSplitter>,
     recorder: Option<SharedRecorder>,
 }
 
 impl Conn {
     pub(crate) fn new(shared: Arc<Shared>, peer: Option<SocketAddr>) -> Self {
-        let splitter = LineSplitter::new(shared.cfg.limits.max_line_bytes);
         Conn {
             shared,
             peer,
             guard: None,
             kill_rx: None,
+            start_tx: None,
             channel: None,
             pty: None,
             input_tx: None,
-            splitter,
+            splitter: None,
             recorder: None,
         }
     }
 
-    async fn emit_input_line(&self, line: String) {
-        let Some(guard) = &self.guard else { return };
-        let message = Message::SessionInput(SessionInput {
-            node: self.shared.cfg.entry_node.clone(),
-            line: Hostile::new(line),
-        });
-        let _ = self
-            .shared
-            .bus
-            .send(Envelope::new(&guard.id, message))
-            .await;
+    /// Envoie les lignes au bus. Faux si le bus ne répond plus : la session ne
+    /// doit alors pas continuer sans trace.
+    async fn emit_lines(&self, lines: Vec<String>) -> bool {
+        let Some(guard) = &self.guard else {
+            return false;
+        };
+        for line in lines {
+            if !guard.emit_input(line).await {
+                return false;
+            }
+        }
+        true
     }
 
-    /// Lance le relais vers web-01 (shell interactif ou commande).
+    /// Rend ce qui a été tapé sans Entrée final.
+    fn pending_line(&self) -> Vec<String> {
+        let Some(splitter) = &self.splitter else {
+            return Vec::new();
+        };
+        splitter
+            .lock()
+            .ok()
+            .and_then(|mut s| s.finish())
+            .into_iter()
+            .collect()
+    }
+
+    /// Passe le relais au superviseur (shell interactif ou commande).
     async fn start(
         &mut self,
         channel: ChannelId,
         command: Option<Vec<u8>>,
         session: &mut Session,
     ) -> Result<(), russh::Error> {
-        let (Some(guard), Some(kill_rx)) = (self.guard.clone(), self.kill_rx.take()) else {
-            return session.channel_failure(channel);
-        };
         if Some(channel) != self.channel || self.input_tx.is_some() {
-            self.kill_rx = Some(kill_rx);
             return session.channel_failure(channel);
         }
+        let Some(start_tx) = self.start_tx.take() else {
+            return session.channel_failure(channel);
+        };
+        let Some(guard) = self.guard.clone() else {
+            return session.channel_failure(channel);
+        };
+
+        let (cols, rows) = self
+            .pty
+            .as_ref()
+            .map(|(_, c, r)| (*c, *r))
+            .unwrap_or(DEFAULT_SIZE);
+        let recorder = open_recorder(&self.shared, &guard.id, cols, rows);
+        // Avec un terminal, la machine efface elle-même sur retour arrière :
+        // la ligne journalisée reste ce qu'elle a lu.
+        let splitter = Arc::new(Mutex::new(LineSplitter::new(
+            self.shared.cfg.limits.max_line_bytes,
+            self.pty.is_some(),
+        )));
+        let (tx, rx) = mpsc::channel(64);
+        let relay = Relay {
+            channel,
+            command: command.clone(),
+            pty: self.pty.clone(),
+            rx,
+            recorder: recorder.clone(),
+            splitter: splitter.clone(),
+        };
+        if start_tx.send(relay).is_err() {
+            // Le superviseur a déjà arrêté la session (ordre kill, délai).
+            return session.channel_failure(channel);
+        }
+        self.input_tx = Some(tx);
+        self.splitter = Some(splitter);
+        self.recorder = recorder;
         session.channel_success(channel)?;
 
         if let Some(cmd) = &command {
@@ -173,29 +250,10 @@ impl Conn {
             if cut.len() < text.len() {
                 line.push_str(TRUNCATED_MARK);
             }
-            self.emit_input_line(line).await;
+            if !self.emit_lines(vec![line]).await {
+                return Err(russh::Error::Disconnect);
+            }
         }
-
-        let (cols, rows) = self
-            .pty
-            .as_ref()
-            .map(|(_, c, r)| (*c, *r))
-            .unwrap_or(DEFAULT_SIZE);
-        self.recorder = open_recorder(&self.shared, &guard.id, cols, rows);
-
-        let (tx, rx) = mpsc::channel(64);
-        self.input_tx = Some(tx);
-        tokio::spawn(relay(Relay {
-            shared: self.shared.clone(),
-            guard,
-            handle: session.handle(),
-            channel,
-            command,
-            pty: self.pty.clone(),
-            rx,
-            kill_rx,
-            recorder: self.recorder.clone(),
-        }));
         Ok(())
     }
 }
@@ -234,7 +292,10 @@ impl Handler for Conn {
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
         // Le mot de passe n'est comparé qu'ici : il n'est ni gardé ni journalisé.
-        if self.guard.is_some() || !self.shared.accounts.check(user, password) {
+        if self.guard.is_some()
+            || self.shared.bus.is_closed()
+            || !self.shared.accounts.check(user, password)
+        {
             return Ok(reject_retry());
         }
         let Some(id) = self.shared.try_acquire() else {
@@ -268,11 +329,29 @@ impl Handler for Conn {
             .await
             .is_err()
         {
-            return Ok(Auth::reject());
+            return Ok(reject_retry());
         }
         self.guard = Some(guard);
         self.kill_rx = Some(kill_rx);
         Ok(Auth::Accept)
+    }
+
+    /// Dès l'authentification, la session a un superviseur : la place est
+    /// prise, elle doit être rendue même si l'attaquant n'ouvre jamais de shell.
+    async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
+        let (Some(guard), Some(kill_rx)) = (self.guard.clone(), self.kill_rx.take()) else {
+            return Ok(());
+        };
+        let (start_tx, start_rx) = oneshot::channel();
+        self.start_tx = Some(start_tx);
+        tokio::spawn(supervise(
+            self.shared.clone(),
+            guard,
+            session.handle(),
+            kill_rx,
+            start_rx,
+        ));
+        Ok(())
     }
 
     async fn channel_open_session(
@@ -389,12 +468,21 @@ impl Handler for Conn {
         data: &[u8],
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if Some(channel) != self.channel {
+        // Tant qu'aucun shell n'est ouvert, rien n'est relayé ni capturé.
+        let Some(splitter) = self.splitter.clone() else {
+            return Ok(());
+        };
+        if self.input_tx.is_none() || Some(channel) != self.channel {
             return Ok(());
         }
         record(&self.recorder, Direction::Input, data);
-        for line in self.splitter.push(data) {
-            self.emit_input_line(line).await;
+        let lines = splitter
+            .lock()
+            .map(|mut s| s.push(data))
+            .unwrap_or_default();
+        if !self.emit_lines(lines).await {
+            // Le bus ne répond plus : on ne relaie pas des frappes non capturées.
+            return Err(russh::Error::Disconnect);
         }
         if let Some(tx) = &self.input_tx {
             // Le canal est borné : si web-01 est lent, l'attaquant est ralenti.
@@ -431,6 +519,11 @@ impl Handler for Conn {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         if Some(channel) == self.channel {
+            // Une commande tapée sans Entrée ne doit pas disparaître du journal.
+            let rest = self.pending_line();
+            if !self.emit_lines(rest).await {
+                return Err(russh::Error::Disconnect);
+            }
             if let Some(tx) = &self.input_tx {
                 let _ = tx.send(Input::Eof).await;
             }
@@ -444,6 +537,8 @@ impl Handler for Conn {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         if Some(channel) == self.channel {
+            let rest = self.pending_line();
+            let _ = self.emit_lines(rest).await;
             // Fermer l'envoi met fin à la tâche de relais.
             self.input_tx = None;
         }
@@ -451,31 +546,26 @@ impl Handler for Conn {
     }
 }
 
-struct Relay {
-    shared: Arc<Shared>,
-    guard: Arc<SessionGuard>,
-    handle: russh::server::Handle,
-    channel: ChannelId,
-    command: Option<Vec<u8>>,
-    pty: Option<(String, u32, u32)>,
-    rx: mpsc::Receiver<Input>,
-    kill_rx: oneshot::Receiver<()>,
-    recorder: Option<SharedRecorder>,
+/// Côté web-01 : la clé d'hôte doit être celle attendue, sinon aucun
+/// identifiant n'est envoyé (un attaquant qui se placerait entre la gateway
+/// et web-01 ne pourrait pas les récupérer).
+struct BackendClient {
+    expected: PublicKey,
 }
-
-/// Côté web-01 : on ne vérifie pas la clé d'hôte, car le réseau entre la
-/// gateway et web-01 est interne et isolé. À durcir (clé épinglée) si ce
-/// réseau n'est plus de confiance.
-struct BackendClient;
 
 impl client::Handler for BackendClient {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        _key: &russh::keys::PublicKeyOrCertificate,
+        key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        Ok(true)
+        Ok(match key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => {
+                key.key_data() == self.expected.key_data()
+            }
+            PublicKeyOrCertificate::Certificate(_) => false,
+        })
     }
 }
 
@@ -490,7 +580,9 @@ async fn connect_backend(
     let mut handle = client::connect(
         Arc::new(client::Config::default()),
         backend.addr.as_str(),
-        BackendClient,
+        BackendClient {
+            expected: shared.backend_host_key.clone(),
+        },
     )
     .await?;
     let auth = match &shared.backend_auth {
@@ -521,24 +613,152 @@ async fn connect_backend(
     Ok((handle, channel))
 }
 
-async fn relay(r: Relay) {
+/// Attend que le signal passe à `true`. Un émetteur disparu n'est pas un
+/// signal : on attend alors indéfiniment (les autres causes d'arrêt restent
+/// actives). Le `let` relâche la référence au `watch` avant l'attente, sinon la
+/// future ne serait pas `Send`.
+async fn wait_true(rx: &mut watch::Receiver<bool>) {
+    let fired = rx.wait_for(|v| *v).await.is_ok();
+    if !fired {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Attend un arrêt forcé : ordre `kill`, bus perdu ou durée maximale.
+async fn forced_stop(
+    kill: &mut watch::Receiver<bool>,
+    bus_closed: &mut watch::Receiver<bool>,
+    deadline: Instant,
+) -> CloseReason {
+    tokio::select! {
+        _ = wait_true(kill) => CloseReason::Killed,
+        _ = wait_true(bus_closed) => CloseReason::Killed,
+        _ = tokio::time::sleep_until(deadline) => CloseReason::Timeout,
+    }
+}
+
+/// Une tâche par session authentifiée.
+async fn supervise(
+    shared: Arc<Shared>,
+    guard: Arc<SessionGuard>,
+    handle: russh::server::Handle,
+    mut kill: watch::Receiver<bool>,
+    mut start_rx: oneshot::Receiver<Relay>,
+) {
+    let limits = shared.cfg.limits;
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(limits.max_session_secs);
+    let mut bus_closed = shared.bus.closed();
+
+    // Phase 1 : attendre l'ouverture du shell, pas indéfiniment (sinon un
+    // compte valide pourrait garder une place sans rien faire).
+    let setup = tokio::time::sleep(Duration::from_secs(limits.setup_secs));
+    let relay = tokio::select! {
+        relay = &mut start_rx => relay.ok(),
+        reason = forced_stop(&mut kill, &mut bus_closed, deadline) => {
+            return end(&guard, &handle, None, reason).await;
+        }
+        _ = setup => {
+            return end(&guard, &handle, None, CloseReason::Timeout).await;
+        }
+    };
+    let Some(relay) = relay else {
+        // La connexion a disparu sans ouvrir de shell.
+        return end(&guard, &handle, None, CloseReason::Disconnect).await;
+    };
+    let channel = relay.channel;
+    let recorder = relay.recorder.clone();
+    let splitter = relay.splitter.clone();
+
+    // Phase 2 : le relais est une future que l'on peut annuler.
+    let activity = Arc::new(AtomicU64::new(0));
+    let idle = Duration::from_secs(limits.idle_secs);
+    // `Box::pin` : `drop(run)` détruit vraiment la future (connexion vers
+    // web-01 comprise), ce que ne ferait pas un simple `tokio::pin!`.
+    let mut run = Box::pin(relay_loop(
+        &shared,
+        &handle,
+        relay,
+        started,
+        activity.clone(),
+    ));
+    let reason = loop {
+        let last = started + Duration::from_millis(activity.load(Ordering::Relaxed));
+        tokio::select! {
+            reason = &mut run => break reason,
+            reason = forced_stop(&mut kill, &mut bus_closed, deadline) => break reason,
+            _ = tokio::time::sleep_until(last + idle) => {
+                let last = started + Duration::from_millis(activity.load(Ordering::Relaxed));
+                if Instant::now() >= last + idle {
+                    break CloseReason::Timeout;
+                }
+            }
+        }
+    };
+    // Annule le relais s'il tourne encore (écriture bloquée, par exemple).
+    drop(run);
+
+    // Dernière ligne tapée sans Entrée.
+    // (Le verrou est relâché avant l'envoi : `let` sépare les deux.)
+    let rest = splitter.lock().ok().and_then(|mut s| s.finish());
+    if let Some(line) = rest {
+        let _ = timeout(CLEANUP_TIMEOUT, guard.emit_input(line)).await;
+    }
+    end(&guard, &handle, Some((channel, recorder)), reason).await;
+}
+
+/// Fin de session : le message de fin part d'abord, avant toute écriture vers
+/// le client (qui pourrait bloquer).
+async fn end(
+    guard: &SessionGuard,
+    handle: &russh::server::Handle,
+    channel: Option<(ChannelId, Option<SharedRecorder>)>,
+    reason: CloseReason,
+) {
+    guard.set_reason(reason);
+    if let Some((_, Some(recorder))) = &channel {
+        if let Ok(mut r) = recorder.lock() {
+            let _ = r.flush();
+        }
+    }
+    guard.finish().await;
+    if let Some((channel, _)) = channel {
+        let _ = timeout(CLEANUP_TIMEOUT, handle.close(channel)).await;
+    }
+    // Fin normale : pas de `disconnect`, il peut jeter les données encore en
+    // attente d'envoi (la sortie d'une commande). Le client ferme la connexion,
+    // et la place de session est déjà libérée. Un arrêt forcé coupe tout de suite.
+    if reason != CloseReason::Disconnect {
+        let _ = timeout(
+            CLEANUP_TIMEOUT,
+            handle.disconnect(Disconnect::ByApplication, String::new(), String::new()),
+        )
+        .await;
+    }
+}
+
+/// Copie les octets dans les deux sens jusqu'à la fin du shell ou de l'entrée.
+async fn relay_loop(
+    shared: &Shared,
+    handle: &russh::server::Handle,
+    relay: Relay,
+    started: Instant,
+    activity: Arc<AtomicU64>,
+) -> CloseReason {
     let Relay {
-        shared,
-        guard,
-        handle,
         channel,
         command,
         pty,
         mut rx,
-        mut kill_rx,
         recorder,
-    } = r;
+        ..
+    } = relay;
     let limits = shared.cfg.limits;
-    let idle = Duration::from_secs(limits.idle_secs);
+    let touch = || activity.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
 
-    let connected = tokio::time::timeout(
+    let connected = timeout(
         Duration::from_secs(limits.backend_connect_secs),
-        connect_backend(&shared, command, pty),
+        connect_backend(shared, command, pty),
     )
     .await;
     let (_backend, mut backend_channel) = match connected {
@@ -551,23 +771,16 @@ async fn relay(r: Relay) {
             let _ = handle
                 .data(channel, b"Connection closed\r\n".to_vec())
                 .await;
-            let _ = handle.close(channel).await;
-            guard.finish().await;
-            return;
+            return CloseReason::Disconnect;
         }
     };
-
-    let deadline = Instant::now() + Duration::from_secs(limits.max_session_secs);
-    let idle_timer = tokio::time::sleep(idle);
-    tokio::pin!(idle_timer);
-    let mut reason = CloseReason::Disconnect;
 
     loop {
         tokio::select! {
             msg = backend_channel.wait() => match msg {
                 Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
                     record(&recorder, Direction::Output, &data);
-                    idle_timer.as_mut().reset(Instant::now() + idle);
+                    touch();
                     if handle.data(channel, data).await.is_err() {
                         break;
                     }
@@ -583,7 +796,7 @@ async fn relay(r: Relay) {
             },
             input = rx.recv() => match input {
                 Some(Input::Data(bytes)) => {
-                    idle_timer.as_mut().reset(Instant::now() + idle);
+                    touch();
                     if backend_channel.data_bytes(bytes).await.is_err() {
                         break;
                     }
@@ -596,36 +809,7 @@ async fn relay(r: Relay) {
                 }
                 None => break,
             },
-            _ = &mut kill_rx => {
-                reason = CloseReason::Killed;
-                break;
-            }
-            _ = tokio::time::sleep_until(deadline) => {
-                reason = CloseReason::Timeout;
-                break;
-            }
-            _ = &mut idle_timer => {
-                reason = CloseReason::Timeout;
-                break;
-            }
         }
     }
-
-    guard.set_reason(reason);
-    if let Some(recorder) = &recorder {
-        if let Ok(mut r) = recorder.lock() {
-            let _ = r.flush();
-        }
-    }
-    let _ = handle.close(channel).await;
-    guard.finish().await;
-    // Fin normale : pas de `disconnect`, il peut jeter les données encore en
-    // attente d'envoi (la sortie d'une commande). Le client ferme la connexion,
-    // et la place de session est déjà libérée. Un arrêt forcé (kill, durée
-    // maximale) coupe tout de suite.
-    if reason != CloseReason::Disconnect {
-        let _ = handle
-            .disconnect(Disconnect::ByApplication, String::new(), String::new())
-            .await;
-    }
+    CloseReason::Disconnect
 }
