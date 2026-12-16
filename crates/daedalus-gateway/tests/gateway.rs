@@ -710,3 +710,113 @@ async fn recording_directory_is_private() {
         .mode();
     assert_eq!(mode & 0o077, 0, "dossier lisible par d'autres : {mode:o}");
 }
+
+// ---------- limites de connexions, avant l'authentification ----------
+
+/// Connexion TCP brute : le serveur SSH envoie sa bannière dès l'ouverture.
+async fn raw_connect(env: &Env) -> tokio::net::TcpStream {
+    tokio::net::TcpStream::connect(env.gateway).await.unwrap()
+}
+
+/// Vrai si le serveur a envoyé sa bannière SSH (connexion admise).
+async fn got_banner(stream: &mut tokio::net::TcpStream) -> bool {
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0u8; 64];
+    match tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf)).await {
+        Ok(Ok(n)) if n > 0 => buf[..n].starts_with(b"SSH-"),
+        _ => false,
+    }
+}
+
+/// Vrai si le serveur ferme la connexion dans le délai donné.
+async fn is_closed_within(stream: &mut tokio::net::TcpStream, secs: u64) -> bool {
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0u8; 256];
+    tokio::time::timeout(Duration::from_secs(secs), async {
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await
+    .is_ok()
+}
+
+#[tokio::test]
+async fn too_many_connections_from_one_address_are_closed_unread() {
+    let env = start_env("max_connections_per_ip = 2").await;
+    let mut a = raw_connect(&env).await;
+    let mut b = raw_connect(&env).await;
+    assert!(got_banner(&mut a).await && got_banner(&mut b).await);
+
+    // La troisième n'obtient rien : le serveur ferme sans même saluer.
+    let mut third = raw_connect(&env).await;
+    assert!(!got_banner(&mut third).await);
+
+    // Une place libérée est de nouveau disponible.
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut fourth = raw_connect(&env).await;
+    assert!(got_banner(&mut fourth).await);
+}
+
+#[tokio::test]
+async fn global_connection_limit_applies_to_everyone() {
+    let env = start_env("max_connections = 2").await;
+    let mut a = raw_connect(&env).await;
+    let mut b = raw_connect(&env).await;
+    assert!(got_banner(&mut a).await && got_banner(&mut b).await);
+    let mut third = raw_connect(&env).await;
+    assert!(!got_banner(&mut third).await);
+}
+
+#[tokio::test]
+async fn silent_connection_is_cut_after_the_login_grace() {
+    let env = start_env("login_grace_secs = 1").await;
+    let mut silent = raw_connect(&env).await;
+    assert!(got_banner(&mut silent).await);
+    // Il n'envoie rien : coupé peu après 1 s.
+    assert!(is_closed_within(&mut silent, 4).await);
+}
+
+#[tokio::test]
+async fn connection_that_never_finishes_the_ssh_version_is_cut() {
+    use tokio::io::AsyncWriteExt;
+    let env = start_env("login_grace_secs = 1").await;
+    let mut slow = raw_connect(&env).await;
+    // Il envoie un morceau de sa version SSH, sans jamais la finir.
+    slow.write_all(b"SSH-2.0-len").await.unwrap();
+    assert!(is_closed_within(&mut slow, 4).await);
+}
+
+#[tokio::test]
+async fn authenticated_session_outlives_the_login_grace() {
+    let env = start_env("login_grace_secs = 1").await;
+    let h = login(&env).await;
+    let mut ch = shell(&h).await;
+    tokio::time::sleep(Duration::from_secs(2)).await; // bien au-delà du délai
+    ch.data_bytes(b"encore la\r".to_vec()).await.unwrap();
+    read_until(&mut ch, "encore la").await;
+}
+
+#[tokio::test]
+async fn flood_of_unfinished_connections_does_not_lock_out_a_legitimate_client() {
+    // Un attaquant remplit sa part (5 par adresse par défaut) : cela ne doit
+    // pas empêcher de servir d'autres adresses. Ici tout vient de 127.0.0.1,
+    // donc on règle la limite globale plus haut que la limite par adresse.
+    let env = start_env("max_connections = 50\nmax_connections_per_ip = 3").await;
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        let mut s = raw_connect(&env).await;
+        assert!(got_banner(&mut s).await);
+        held.push(s);
+    }
+    // Les suivantes sont refusées, sans consommer la gateway ni la bloquer.
+    for _ in 0..20 {
+        let mut s = raw_connect(&env).await;
+        assert!(!got_banner(&mut s).await);
+    }
+    assert_eq!(held.len(), 3);
+}

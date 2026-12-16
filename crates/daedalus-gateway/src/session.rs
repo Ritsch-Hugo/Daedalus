@@ -140,6 +140,8 @@ struct Relay {
 pub struct Conn {
     shared: Arc<Shared>,
     peer: Option<SocketAddr>,
+    /// Passe à vrai à l'authentification : le délai de connexion ne s'applique plus.
+    authed: Arc<AtomicBool>,
     guard: Option<Arc<SessionGuard>>,
     kill_rx: Option<watch::Receiver<bool>>,
     start_tx: Option<oneshot::Sender<Relay>>,
@@ -151,10 +153,15 @@ pub struct Conn {
 }
 
 impl Conn {
-    pub(crate) fn new(shared: Arc<Shared>, peer: Option<SocketAddr>) -> Self {
+    pub(crate) fn new(
+        shared: Arc<Shared>,
+        peer: Option<SocketAddr>,
+        authed: Arc<AtomicBool>,
+    ) -> Self {
         Conn {
             shared,
             peer,
+            authed,
             guard: None,
             kill_rx: None,
             start_tx: None,
@@ -339,6 +346,7 @@ impl Handler for Conn {
     /// Dès l'authentification, la session a un superviseur : la place est
     /// prise, elle doit être rendue même si l'attaquant n'ouvre jamais de shell.
     async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
+        self.authed.store(true, Ordering::Release);
         let (Some(guard), Some(kill_rx)) = (self.guard.clone(), self.kill_rx.take()) else {
             return Ok(());
         };

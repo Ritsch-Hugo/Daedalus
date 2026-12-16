@@ -1,21 +1,23 @@
 //! État partagé et boucle d'écoute de la gateway.
 
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{Shutdown, SocketAddr};
 use std::os::unix::fs::DirBuilderExt;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use daedalus_capture::{Pseudonymizer, SaltError};
 use russh::keys::{PrivateKey, PublicKey};
-use russh::server::{Config as SshConfig, Server};
+use russh::server::{run_stream, Config as SshConfig};
 use russh::{MethodKind, MethodSet};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 
 use crate::accounts::Accounts;
 use crate::busio::{BusHandle, Killers};
 use crate::config::Config;
+use crate::limiter::{Admission, ConnLimiter};
 use crate::session::Conn;
 
 /// Identifiants du compte de la gateway sur web-01.
@@ -54,6 +56,7 @@ pub struct Shared {
     pub(crate) killers: Arc<Killers>,
     pub(crate) backend_auth: BackendAuth,
     pub(crate) backend_host_key: PublicKey,
+    limiter: Arc<ConnLimiter>,
     host_key: PrivateKey,
     active: AtomicUsize,
     next_id: AtomicU64,
@@ -101,8 +104,13 @@ impl Shared {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
+        let limiter = ConnLimiter::new(
+            cfg.limits.max_connections,
+            cfg.limits.max_connections_per_ip,
+        );
         Ok(Arc::new(Shared {
             cfg,
+            limiter,
             accounts,
             pseudo,
             bus,
@@ -156,27 +164,92 @@ impl Shared {
     }
 }
 
-struct Listener {
-    shared: Arc<Shared>,
-}
-
-impl Server for Listener {
-    type Handler = Conn;
-
-    fn new_client(&mut self, peer: Option<SocketAddr>) -> Conn {
-        Conn::new(self.shared.clone(), peer)
-    }
-
-    fn handle_session_error(&mut self, error: russh::Error) {
-        // Le texte d'erreur de russh vient du protocole, pas de la saisie de
-        // l'attaquant, mais on reste sobre.
-        eprintln!("gateway : erreur de session : {error}");
-    }
-}
-
-/// Accepte les connexions SSH sur `listener` jusqu'à une erreur.
+/// Accepte les connexions TCP et les confie à russh, à condition qu'elles
+/// passent les limites. Une connexion refusée est fermée sans rien lire.
 pub async fn serve(shared: Arc<Shared>, listener: TcpListener) -> std::io::Result<()> {
     let config = Arc::new(shared.ssh_config());
-    let mut server = Listener { shared };
-    server.run_on_socket(config, &listener).await
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                // Par exemple trop de fichiers ouverts : on attend plutôt que
+                // de tourner à vide.
+                eprintln!("gateway : accept : {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let Some(admission) = shared.limiter.admit(peer.ip()) else {
+            drop(stream);
+            continue;
+        };
+        tokio::spawn(connection(
+            shared.clone(),
+            config.clone(),
+            stream,
+            peer,
+            admission,
+        ));
+    }
+}
+
+/// Une connexion, de l'acceptation à la fin. `admission` est rendue à la fin.
+async fn connection(
+    shared: Arc<Shared>,
+    config: Arc<SshConfig>,
+    stream: TcpStream,
+    peer: SocketAddr,
+    _admission: Admission,
+) {
+    // Un double du socket, pour pouvoir le couper depuis l'extérieur de russh :
+    // `shutdown` agit sur le socket lui-même, donc sur tous ses doubles.
+    let Ok(std_stream) = stream.into_std() else {
+        return;
+    };
+    let Ok(killer) = std_stream.try_clone() else {
+        return;
+    };
+    let Ok(stream) = TcpStream::from_std(std_stream) else {
+        return;
+    };
+
+    let authed = Arc::new(AtomicBool::new(false));
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    tokio::spawn(login_watchdog(
+        killer,
+        authed.clone(),
+        Duration::from_secs(shared.cfg.limits.login_grace_secs),
+        done_rx,
+    ));
+
+    let conn = Conn::new(shared, Some(peer), authed);
+    match run_stream(config, stream, conn).await {
+        Ok(running) => {
+            if let Err(e) = running.await {
+                eprintln!("gateway : erreur de session : {e}");
+            }
+        }
+        Err(e) => eprintln!("gateway : connexion refusée : {e}"),
+    }
+    drop(done_tx);
+}
+
+/// Coupe la connexion si l'attaquant ne s'est pas authentifié à temps, qu'il
+/// soit lent ou qu'il n'envoie rien (même pas la version SSH). Sans cela, une
+/// connexion inactive pourrait garder sa place jusqu'au délai d'inactivité.
+async fn login_watchdog(
+    killer: std::net::TcpStream,
+    authed: Arc<AtomicBool>,
+    grace: Duration,
+    done: oneshot::Receiver<()>,
+) {
+    tokio::select! {
+        _ = tokio::time::sleep(grace) => {
+            if !authed.load(Ordering::Acquire) {
+                let _ = killer.shutdown(Shutdown::Both);
+            }
+        }
+        // La connexion s'est terminée avant : on rend le descripteur tout de suite.
+        _ = done => {}
+    }
 }
