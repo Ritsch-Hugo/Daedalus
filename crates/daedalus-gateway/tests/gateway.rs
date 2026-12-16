@@ -673,7 +673,7 @@ async fn kill_still_works_when_the_client_stopped_reading() {
     // bloque en écrivant vers lui. L'ordre kill doit quand même fermer la session.
     let env = start_env("").await;
     let h = login(&env).await;
-    let mut ch = shell(&h).await;
+    let ch = shell(&h).await;
     ch.data_bytes(b"flood\r".to_vec()).await.unwrap();
     // On ne lit plus : la fenêtre du client se remplit et la gateway attend.
     tokio::time::sleep(Duration::from_secs(1)).await;
