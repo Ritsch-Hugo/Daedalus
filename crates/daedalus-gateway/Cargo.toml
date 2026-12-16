@@ -1,0 +1,5 @@
+[package]
+name = "daedalus-gateway"
+version = "0.1.0"
+description = "Gateway SSH Daedalus : entrée de l'attaquant, relais vers web-01, capture des frappes"
+edition.workspace = true
