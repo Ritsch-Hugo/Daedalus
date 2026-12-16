@@ -56,6 +56,9 @@ pub struct Limits {
     pub max_connections_per_ip: usize,
     /// Délai pour s'authentifier : au-delà, le socket est coupé.
     pub login_grace_secs: u64,
+    /// Après la fin d'une session, délai laissé au client pour recevoir la fin
+    /// de la sortie avant de couper sa connexion.
+    pub linger_secs: u64,
     pub max_sessions: usize,
     pub max_session_secs: u64,
     pub idle_secs: u64,
@@ -73,6 +76,7 @@ impl Default for Limits {
             max_connections: 200,
             max_connections_per_ip: 5,
             login_grace_secs: 30,
+            linger_secs: 5,
             max_sessions: 20,
             max_session_secs: 3600,
             idle_secs: 600,
@@ -128,6 +132,7 @@ impl Config {
         if l.max_connections == 0
             || l.max_connections_per_ip == 0
             || l.login_grace_secs == 0
+            || l.linger_secs == 0
             || l.max_sessions == 0
             || l.max_session_secs == 0
             || l.idle_secs == 0

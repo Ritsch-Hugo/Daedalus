@@ -820,3 +820,36 @@ async fn flood_of_unfinished_connections_does_not_lock_out_a_legitimate_client()
     }
     assert_eq!(held.len(), 3);
 }
+
+#[tokio::test]
+async fn connection_is_cut_shortly_after_the_session_ends() {
+    // Sans cela, un client pourrait garder la connexion (et sa place) ouverte
+    // indéfiniment après la fin de sa session, en envoyant des paquets de maintien.
+    let env = start_env("linger_secs = 1").await;
+    let h = login(&env).await;
+    let ch = shell(&h).await;
+    ch.close().await.unwrap();
+    env.bus.wait_for("session_closed").await;
+
+    // On ne ferme pas la connexion nous-mêmes : c'est la gateway qui doit le faire.
+    let cut = tokio::time::timeout(Duration::from_secs(6), async {
+        while !h.is_closed() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(
+        cut.is_ok(),
+        "la connexion est restée ouverte après la session"
+    );
+}
+
+#[tokio::test]
+async fn output_of_a_command_still_arrives_before_the_delayed_cut() {
+    // Le délai de maintien existe pour ne pas perdre la sortie d'une commande.
+    let env = start_env("linger_secs = 3").await;
+    let h = login(&env).await;
+    let mut ch = h.channel_open_session().await.unwrap();
+    ch.exec(true, "uname").await.unwrap();
+    read_until(&mut ch, "ran uname").await;
+}

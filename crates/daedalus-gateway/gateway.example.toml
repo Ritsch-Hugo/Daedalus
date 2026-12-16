@@ -21,6 +21,7 @@ password_file = "/etc/daedalus/gateway/backend_password"   # ou key_file = "..."
 max_connections = 200                                 # connexions TCP simultanées, authentifiées ou non
 max_connections_per_ip = 5                            # par adresse (IPv6 : par bloc /64)
 login_grace_secs = 30                                 # délai pour s'authentifier, sinon le socket est coupé
+linger_secs = 5                                       # après la fin d'une session, délai avant de couper la connexion
 max_sessions = 20
 max_session_secs = 3600
 idle_secs = 600

@@ -655,6 +655,7 @@ async fn supervise(
 ) {
     let limits = shared.cfg.limits;
     let started = Instant::now();
+    let linger = Duration::from_secs(limits.linger_secs);
     let deadline = started + Duration::from_secs(limits.max_session_secs);
     let mut bus_closed = shared.bus.closed();
 
@@ -664,15 +665,15 @@ async fn supervise(
     let relay = tokio::select! {
         relay = &mut start_rx => relay.ok(),
         reason = forced_stop(&mut kill, &mut bus_closed, deadline) => {
-            return end(&guard, &handle, None, reason).await;
+            return end(&guard, &handle, None, reason, linger).await;
         }
         _ = setup => {
-            return end(&guard, &handle, None, CloseReason::Timeout).await;
+            return end(&guard, &handle, None, CloseReason::Timeout, linger).await;
         }
     };
     let Some(relay) = relay else {
         // La connexion a disparu sans ouvrir de shell.
-        return end(&guard, &handle, None, CloseReason::Disconnect).await;
+        return end(&guard, &handle, None, CloseReason::Disconnect, linger).await;
     };
     let channel = relay.channel;
     let recorder = relay.recorder.clone();
@@ -712,7 +713,7 @@ async fn supervise(
     if let Some(line) = rest {
         let _ = timeout(CLEANUP_TIMEOUT, guard.emit_input(line)).await;
     }
-    end(&guard, &handle, Some((channel, recorder)), reason).await;
+    end(&guard, &handle, Some((channel, recorder)), reason, linger).await;
 }
 
 /// Fin de session : le message de fin part d'abord, avant toute écriture vers
@@ -722,6 +723,7 @@ async fn end(
     handle: &russh::server::Handle,
     channel: Option<(ChannelId, Option<SharedRecorder>)>,
     reason: CloseReason,
+    linger: Duration,
 ) {
     guard.set_reason(reason);
     if let Some((_, Some(recorder))) = &channel {
@@ -733,15 +735,27 @@ async fn end(
     if let Some((channel, _)) = channel {
         let _ = timeout(CLEANUP_TIMEOUT, handle.close(channel)).await;
     }
-    // Fin normale : pas de `disconnect`, il peut jeter les données encore en
-    // attente d'envoi (la sortie d'une commande). Le client ferme la connexion,
-    // et la place de session est déjà libérée. Un arrêt forcé coupe tout de suite.
+    // Fin normale : pas de `disconnect` immédiat, il peut jeter les données
+    // encore en attente d'envoi (la sortie d'une commande). On coupe après un
+    // court délai : sans cela, un client pourrait garder la connexion (et sa
+    // place d'admission) ouverte indéfiniment après la fin de sa session.
+    // Un arrêt forcé (kill, durée maximale) coupe tout de suite.
     if reason != CloseReason::Disconnect {
         let _ = timeout(
             CLEANUP_TIMEOUT,
             handle.disconnect(Disconnect::ByApplication, String::new(), String::new()),
         )
         .await;
+    } else {
+        let handle = handle.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(linger).await;
+            let _ = timeout(
+                CLEANUP_TIMEOUT,
+                handle.disconnect(Disconnect::ByApplication, String::new(), String::new()),
+            )
+            .await;
+        });
     }
 }
 

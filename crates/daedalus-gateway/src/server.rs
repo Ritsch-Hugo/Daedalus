@@ -16,7 +16,7 @@ use tokio::sync::oneshot;
 
 use crate::accounts::Accounts;
 use crate::busio::{BusHandle, Killers};
-use crate::config::Config;
+use crate::config::{Config, Limits};
 use crate::limiter::{Admission, ConnLimiter};
 use crate::session::Conn;
 
@@ -218,7 +218,7 @@ async fn connection(
     tokio::spawn(login_watchdog(
         killer,
         authed.clone(),
-        Duration::from_secs(shared.cfg.limits.login_grace_secs),
+        shared.cfg.limits,
         done_rx,
     ));
 
@@ -234,22 +234,33 @@ async fn connection(
     drop(done_tx);
 }
 
-/// Coupe la connexion si l'attaquant ne s'est pas authentifié à temps, qu'il
-/// soit lent ou qu'il n'envoie rien (même pas la version SSH). Sans cela, une
-/// connexion inactive pourrait garder sa place jusqu'au délai d'inactivité.
+/// Garde-fou sur la durée de vie d'une connexion, quoi que fasse le client :
+/// - non authentifiée après `login_grace_secs` : coupée (même si elle n'envoie
+///   rien, ou envoie goutte à goutte) ;
+/// - authentifiée : coupée après la durée maximale d'une session plus le délai
+///   de maintien et une marge, même si le superviseur de session n'a pas fini.
 async fn login_watchdog(
     killer: std::net::TcpStream,
     authed: Arc<AtomicBool>,
-    grace: Duration,
-    done: oneshot::Receiver<()>,
+    limits: Limits,
+    mut done: oneshot::Receiver<()>,
 ) {
+    let grace = Duration::from_secs(limits.login_grace_secs);
     tokio::select! {
         _ = tokio::time::sleep(grace) => {
             if !authed.load(Ordering::Acquire) {
                 let _ = killer.shutdown(Shutdown::Both);
+                return;
             }
         }
         // La connexion s'est terminée avant : on rend le descripteur tout de suite.
-        _ = done => {}
+        _ = &mut done => return,
+    }
+    let ceiling = Duration::from_secs(limits.max_session_secs + limits.linger_secs + 30);
+    tokio::select! {
+        _ = tokio::time::sleep(ceiling) => {
+            let _ = killer.shutdown(Shutdown::Both);
+        }
+        _ = &mut done => {}
     }
 }
