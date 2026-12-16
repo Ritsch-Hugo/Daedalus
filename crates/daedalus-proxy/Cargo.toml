@@ -1,0 +1,5 @@
+[package]
+name = "daedalus-proxy"
+version = "0.1.0"
+description = "Proxy de pivot Daedalus : annonces, réponses aux scans, relais SSH entre microVMs"
+edition.workspace = true
