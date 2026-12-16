@@ -12,7 +12,7 @@ use russh::keys::{PrivateKey, PublicKey};
 use russh::server::{run_stream, Config as SshConfig};
 use russh::{MethodKind, MethodSet};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 
 use crate::accounts::Accounts;
 use crate::busio::{BusHandle, Killers};
@@ -214,15 +214,17 @@ async fn connection(
     };
 
     let authed = Arc::new(AtomicBool::new(false));
+    let session_over = Arc::new(Notify::new());
     let (done_tx, done_rx) = oneshot::channel::<()>();
     tokio::spawn(login_watchdog(
         killer,
         authed.clone(),
+        session_over.clone(),
         shared.cfg.limits,
         done_rx,
     ));
 
-    let conn = Conn::new(shared, Some(peer), authed);
+    let conn = Conn::new(shared, Some(peer), authed, session_over);
     match run_stream(config, stream, conn).await {
         Ok(running) => {
             if let Err(e) = running.await {
@@ -234,18 +236,23 @@ async fn connection(
     drop(done_tx);
 }
 
-/// Garde-fou sur la durée de vie d'une connexion, quoi que fasse le client :
+/// Garde-fou sur la durée de vie d'une connexion, quoi que fasse le client.
+/// Il agit sur le socket lui-même, pas sur russh :
 /// - non authentifiée après `login_grace_secs` : coupée (même si elle n'envoie
 ///   rien, ou envoie goutte à goutte) ;
-/// - authentifiée : coupée après la durée maximale d'une session plus le délai
-///   de maintien et une marge, même si le superviseur de session n'a pas fini.
+/// - session finie : coupée `linger_secs` plus tard, même si le client ignore
+///   la déconnexion ou ne lit plus ;
+/// - authentifiée : coupée au plus tard après la durée maximale d'une session
+///   plus le délai de maintien et une marge, si le superviseur n'a pas fini.
 async fn login_watchdog(
     killer: std::net::TcpStream,
     authed: Arc<AtomicBool>,
+    session_over: Arc<Notify>,
     limits: Limits,
     mut done: oneshot::Receiver<()>,
 ) {
     let grace = Duration::from_secs(limits.login_grace_secs);
+    let linger = Duration::from_secs(limits.linger_secs);
     tokio::select! {
         _ = tokio::time::sleep(grace) => {
             if !authed.load(Ordering::Acquire) {
@@ -255,9 +262,23 @@ async fn login_watchdog(
         }
         // La connexion s'est terminée avant : on rend le descripteur tout de suite.
         _ = &mut done => return,
+        // Une session peut finir avant le délai (connexion très courte).
+        _ = session_over.notified() => {
+            tokio::select! {
+                _ = tokio::time::sleep(linger) => { let _ = killer.shutdown(Shutdown::Both); }
+                _ = &mut done => {}
+            }
+            return;
+        }
     }
     let ceiling = Duration::from_secs(limits.max_session_secs + limits.linger_secs + 30);
     tokio::select! {
+        _ = session_over.notified() => {
+            tokio::select! {
+                _ = tokio::time::sleep(linger) => { let _ = killer.shutdown(Shutdown::Both); }
+                _ = &mut done => {}
+            }
+        }
         _ = tokio::time::sleep(ceiling) => {
             let _ = killer.shutdown(Shutdown::Both);
         }

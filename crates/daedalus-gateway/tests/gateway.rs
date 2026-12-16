@@ -853,3 +853,34 @@ async fn output_of_a_command_still_arrives_before_the_delayed_cut() {
     ch.exec(true, "uname").await.unwrap();
     read_until(&mut ch, "ran uname").await;
 }
+
+#[tokio::test]
+async fn slot_is_freed_even_when_the_client_stopped_reading_and_ignores_disconnect() {
+    // Le client ne lit plus pendant que web-01 envoie 8 Mio : la gateway est
+    // bloquée en écriture, donc un message de déconnexion russh ne partirait
+    // jamais. Après kill, le socket doit être coupé quand même, et la place
+    // (une seule connexion autorisée par adresse) rendue.
+    let env = start_env("max_connections_per_ip = 1\nlinger_secs = 1").await;
+    let h = login(&env).await;
+    let ch = shell(&h).await;
+    ch.data_bytes(b"flood\r".to_vec()).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await; // le client ne lit pas
+
+    let opened = env.bus.wait_for("session_opened").await;
+    let kill = Envelope::new(&opened.session_id, Message::Order(Order::Kill {}));
+    env.bus.to_gateway.send(kill.to_line().unwrap()).unwrap();
+    env.bus.wait_for("session_closed").await;
+
+    // On garde `h` et `ch` : le client ne ferme rien. La place doit se libérer.
+    let mut freed = false;
+    for _ in 0..40 {
+        let mut probe = raw_connect(&env).await;
+        if got_banner(&mut probe).await {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(freed, "la place d'admission est restée prise");
+    drop((h, ch));
+}
