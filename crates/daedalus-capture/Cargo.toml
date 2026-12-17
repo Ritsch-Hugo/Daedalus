@@ -1,0 +1,13 @@
+[package]
+name = "daedalus-capture"
+version = "0.1.0"
+description = "Code commun à la gateway, au proxy et au collecteur : pseudonymisation de l'adresse source"
+edition.workspace = true
+
+[dependencies]
+hmac = "0.13"
+serde_json = "1"
+sha2 = "0.11"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,5 @@
+[package]
+name = "daedalus-collector"
+version = "0.1.0"
+description = "Collecteur exec Daedalus : lit auditd dans la VM et émet exec (donnée non fiable)"
+edition.workspace = true

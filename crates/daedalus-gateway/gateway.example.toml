@@ -1,0 +1,32 @@
+# Aucun secret ici : seulement des chemins. Les fichiers pointés (sel, comptes,
+# mot de passe du backend, clés) sont créés à l'exécution et jamais versionnés.
+
+listen = "0.0.0.0:2222"
+host_key_file = "/etc/daedalus/gateway/host_key"      # ssh-keygen -t ed25519 -N '' -f host_key
+bus_socket = "/run/daedalus/bus.sock"
+salt_file = "/etc/daedalus/gateway/salt"              # au moins 16 octets aléatoires
+accounts_file = "/etc/daedalus/gateway/accounts"      # une ligne "utilisateur:mot_de_passe"
+recording_dir = "/var/lib/daedalus/recordings"        # un fichier .cast par session
+entry_node = "web-01"
+mode = "rules"                                        # fixed, rules ou llm (jamais visible de l'attaquant)
+
+[backend]                                             # web-01
+addr = "10.0.0.2:22"
+user = "root"
+host_public_key_file = "/etc/daedalus/gateway/web-01.pub"      # clé d'hôte attendue de web-01 (obligatoire)
+password_file = "/etc/daedalus/gateway/backend_password"   # ou key_file = "...", pas les deux
+
+# Valeurs par défaut, à ajuster.
+[limits]
+max_connections = 200                                 # connexions TCP simultanées, authentifiées ou non
+max_connections_per_ip = 5                            # par adresse (IPv6 : par bloc /64)
+login_grace_secs = 30                                 # délai pour s'authentifier, sinon le socket est coupé
+linger_secs = 5                                       # après la fin d'une session, délai avant de couper la connexion
+max_sessions = 20
+max_session_secs = 3600
+idle_secs = 600
+max_recording_bytes = 10485760
+max_line_bytes = 4096
+max_auth_attempts = 3
+backend_connect_secs = 10
+setup_secs = 30                                       # délai pour ouvrir un shell après l'authentification
