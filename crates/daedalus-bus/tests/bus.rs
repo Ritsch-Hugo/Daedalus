@@ -42,12 +42,19 @@ impl Harness {
     }
 }
 
+/// Le journal peut être lu pendant son écriture : seules les lignes terminées
+/// par `\n` sont décodées, la dernière ligne incomplète est relue au tour suivant.
+/// Lecture en octets : une coupure au milieu d'un caractère UTF-8 ne fait pas
+/// échouer la lecture de tout le fichier.
 async fn wait_journal(path: &Path, pred: impl Fn(&JournalEntry) -> bool) -> JournalEntry {
     timeout(WAIT, async {
         loop {
-            let text = tokio::fs::read_to_string(path).await.unwrap_or_default();
-            for line in text.lines() {
-                let entry: JournalEntry = serde_json::from_str(line).unwrap();
+            let bytes = tokio::fs::read(path).await.unwrap_or_default();
+            let complete = bytes
+                .split_inclusive(|&b| b == b'\n')
+                .filter_map(|line| line.strip_suffix(b"\n"));
+            for line in complete {
+                let entry: JournalEntry = serde_json::from_slice(line).unwrap();
                 if pred(&entry) {
                     return entry;
                 }
