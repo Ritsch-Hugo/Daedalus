@@ -50,6 +50,15 @@ pub struct Backend {
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Limits {
+    /// Connexions TCP simultanées, authentifiées ou non.
+    pub max_connections: usize,
+    /// Connexions simultanées depuis une même adresse (IPv6 : un même /64).
+    pub max_connections_per_ip: usize,
+    /// Délai pour s'authentifier : au-delà, le socket est coupé.
+    pub login_grace_secs: u64,
+    /// Après la fin d'une session, délai laissé au client pour recevoir la fin
+    /// de la sortie avant de couper sa connexion.
+    pub linger_secs: u64,
     pub max_sessions: usize,
     pub max_session_secs: u64,
     pub idle_secs: u64,
@@ -64,6 +73,10 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Limits {
+            max_connections: 200,
+            max_connections_per_ip: 5,
+            login_grace_secs: 30,
+            linger_secs: 5,
             max_sessions: 20,
             max_session_secs: 3600,
             idle_secs: 600,
@@ -116,7 +129,11 @@ impl Config {
             ));
         }
         let l = &self.limits;
-        if l.max_sessions == 0
+        if l.max_connections == 0
+            || l.max_connections_per_ip == 0
+            || l.login_grace_secs == 0
+            || l.linger_secs == 0
+            || l.max_sessions == 0
             || l.max_session_secs == 0
             || l.idle_secs == 0
             || l.max_line_bytes == 0

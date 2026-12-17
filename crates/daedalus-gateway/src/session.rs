@@ -24,7 +24,7 @@ use russh::server::{Auth, Handler, Msg, Session};
 use russh::{
     Channel, ChannelId, ChannelMsg, ChannelOpenFailure, Disconnect, MethodKind, MethodSet, Pty,
 };
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::{timeout, Instant};
 
 use crate::server::{BackendAuth, Shared};
@@ -140,6 +140,11 @@ struct Relay {
 pub struct Conn {
     shared: Arc<Shared>,
     peer: Option<SocketAddr>,
+    /// Passe à vrai à l'authentification : le délai de connexion ne s'applique plus.
+    authed: Arc<AtomicBool>,
+    /// Prévient le garde-fou de la connexion que la session est finie : il
+    /// coupera alors le socket après `linger_secs`.
+    session_over: Arc<Notify>,
     guard: Option<Arc<SessionGuard>>,
     kill_rx: Option<watch::Receiver<bool>>,
     start_tx: Option<oneshot::Sender<Relay>>,
@@ -151,10 +156,17 @@ pub struct Conn {
 }
 
 impl Conn {
-    pub(crate) fn new(shared: Arc<Shared>, peer: Option<SocketAddr>) -> Self {
+    pub(crate) fn new(
+        shared: Arc<Shared>,
+        peer: Option<SocketAddr>,
+        authed: Arc<AtomicBool>,
+        session_over: Arc<Notify>,
+    ) -> Self {
         Conn {
             shared,
             peer,
+            authed,
+            session_over,
             guard: None,
             kill_rx: None,
             start_tx: None,
@@ -339,6 +351,7 @@ impl Handler for Conn {
     /// Dès l'authentification, la session a un superviseur : la place est
     /// prise, elle doit être rendue même si l'attaquant n'ouvre jamais de shell.
     async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
+        self.authed.store(true, Ordering::Release);
         let (Some(guard), Some(kill_rx)) = (self.guard.clone(), self.kill_rx.take()) else {
             return Ok(());
         };
@@ -350,6 +363,7 @@ impl Handler for Conn {
             session.handle(),
             kill_rx,
             start_rx,
+            self.session_over.clone(),
         ));
         Ok(())
     }
@@ -644,6 +658,7 @@ async fn supervise(
     handle: russh::server::Handle,
     mut kill: watch::Receiver<bool>,
     mut start_rx: oneshot::Receiver<Relay>,
+    session_over: Arc<Notify>,
 ) {
     let limits = shared.cfg.limits;
     let started = Instant::now();
@@ -656,15 +671,22 @@ async fn supervise(
     let relay = tokio::select! {
         relay = &mut start_rx => relay.ok(),
         reason = forced_stop(&mut kill, &mut bus_closed, deadline) => {
-            return end(&guard, &handle, None, reason).await;
+            return end(&guard, &handle, None, reason, &session_over).await;
         }
         _ = setup => {
-            return end(&guard, &handle, None, CloseReason::Timeout).await;
+            return end(&guard, &handle, None, CloseReason::Timeout, &session_over).await;
         }
     };
     let Some(relay) = relay else {
         // La connexion a disparu sans ouvrir de shell.
-        return end(&guard, &handle, None, CloseReason::Disconnect).await;
+        return end(
+            &guard,
+            &handle,
+            None,
+            CloseReason::Disconnect,
+            &session_over,
+        )
+        .await;
     };
     let channel = relay.channel;
     let recorder = relay.recorder.clone();
@@ -704,7 +726,14 @@ async fn supervise(
     if let Some(line) = rest {
         let _ = timeout(CLEANUP_TIMEOUT, guard.emit_input(line)).await;
     }
-    end(&guard, &handle, Some((channel, recorder)), reason).await;
+    end(
+        &guard,
+        &handle,
+        Some((channel, recorder)),
+        reason,
+        &session_over,
+    )
+    .await;
 }
 
 /// Fin de session : le message de fin part d'abord, avant toute écriture vers
@@ -714,6 +743,7 @@ async fn end(
     handle: &russh::server::Handle,
     channel: Option<(ChannelId, Option<SharedRecorder>)>,
     reason: CloseReason,
+    session_over: &Notify,
 ) {
     guard.set_reason(reason);
     if let Some((_, Some(recorder))) = &channel {
@@ -725,9 +755,13 @@ async fn end(
     if let Some((channel, _)) = channel {
         let _ = timeout(CLEANUP_TIMEOUT, handle.close(channel)).await;
     }
-    // Fin normale : pas de `disconnect`, il peut jeter les données encore en
-    // attente d'envoi (la sortie d'une commande). Le client ferme la connexion,
-    // et la place de session est déjà libérée. Un arrêt forcé coupe tout de suite.
+    // Le socket sera coupé `linger_secs` après ce signal, quoi que fasse le
+    // client : on ne compte pas sur `russh` pour cela, car si la gateway est
+    // bloquée en écriture vers un client qui ne lit plus, ou si le client
+    // ignore le message de déconnexion, la connexion (et sa place) resterait
+    // ouverte. Le délai laisse arriver la sortie d'une commande qui se termine.
+    session_over.notify_one();
+    // Un arrêt forcé (kill, durée maximale) coupe aussi tout de suite, proprement.
     if reason != CloseReason::Disconnect {
         let _ = timeout(
             CLEANUP_TIMEOUT,
