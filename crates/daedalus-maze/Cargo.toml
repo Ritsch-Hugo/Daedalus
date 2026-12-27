@@ -1,0 +1,13 @@
+[package]
+name = "daedalus-maze"
+version = "0.1.0"
+description = "Vue du labyrinthe pour le dashboard : plie les messages du bus en graphe (sans E/S, compile aussi en wasm)"
+edition.workspace = true
+
+[dependencies]
+daedalus-types = { path = "../daedalus-types" }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+daedalus-sim = { path = "../daedalus-sim" }
+serde_json = "1"

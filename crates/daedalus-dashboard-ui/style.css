@@ -1,0 +1,42 @@
+:root {
+  --bg: #f7f6f3;
+  --ink: #1f2328;
+  --muted: #6b7280;
+  --planned: #c9ced6;
+  --announced: #e8a33d;
+  --reached: #c8443f;
+  --here: #1f6feb;
+  font-family: system-ui, sans-serif;
+  color: var(--ink);
+  background: var(--bg);
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #15171a; --ink: #e6e6e6; --muted: #9aa0a6; --planned: #4a5059; }
+}
+body { margin: 0 auto; max-width: 1100px; padding: 1.5rem; }
+header { display: flex; align-items: baseline; gap: 1rem; }
+h1 { margin: 0; font-size: 1.4rem; }
+h2 { margin: 0 0 .25rem; font-size: 1rem; font-family: ui-monospace, monospace; }
+.live { font-size: .85rem; color: var(--muted); }
+.live.on::before { content: "● "; color: #2da44e; }
+.live.off::before { content: "● "; color: var(--muted); }
+.legend { display: flex; gap: 1.25rem; list-style: none; padding: 0; color: var(--muted); font-size: .85rem; }
+.dot { display: inline-block; width: .8rem; height: .8rem; border-radius: 50%; margin-right: .35rem; vertical-align: -1px; }
+.dot.planned { background: var(--planned); }
+.dot.announced { background: var(--announced); }
+.dot.reached { background: var(--reached); }
+.dot.here { border: 2px solid var(--here); width: .6rem; height: .6rem; }
+.session { margin: 1.5rem 0; padding: 1rem; border: 1px solid color-mix(in srgb, var(--muted) 35%, transparent); border-radius: 8px; overflow-x: auto; }
+.meta, .ttp, .empty { margin: .25rem 0; color: var(--muted); font-size: .85rem; }
+.node circle { stroke: var(--bg); stroke-width: 2; }
+.node.planned circle { fill: var(--planned); stroke: var(--muted); stroke-dasharray: 4 3; }
+.node.announced circle { fill: var(--announced); }
+.node.reached circle { fill: var(--reached); }
+.node.unknown circle { fill: none; stroke: var(--muted); }
+.node.here circle { stroke: var(--here); stroke-width: 4; }
+.node text { fill: var(--ink); text-anchor: middle; font: 12px ui-monospace, monospace; }
+.edge { stroke: var(--muted); stroke-width: 1.5; }
+.edge.seen { stroke-dasharray: 2 4; }
+.edge.scan { stroke-dasharray: 6 4; }
+.edge.connect { stroke-width: 2; }
+.edge.pivot { stroke: var(--ink); stroke-width: 3; }

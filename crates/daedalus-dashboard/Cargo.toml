@@ -1,0 +1,21 @@
+[package]
+name = "daedalus-dashboard"
+version = "0.1.0"
+description = "Backend du dashboard : abonné au bus, sert la vue du labyrinthe (JSON, SSE) et le front"
+edition.workspace = true
+
+[dependencies]
+axum = "0.8.9"
+daedalus-bus = { path = "../daedalus-bus" }
+daedalus-maze = { path = "../daedalus-maze" }
+daedalus-types = { path = "../daedalus-types" }
+futures-util = "0.3.34"
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync"] }
+tower-http = { version = "0.7.1", features = ["fs"] }
+
+[dev-dependencies]
+daedalus-sim = { path = "../daedalus-sim" }
+http-body-util = "0.1.5"
+tokio = { version = "1.55.0", features = ["time"] }
+tower = { version = "0.5.3", features = ["util"] }
